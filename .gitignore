@@ -1,0 +1,5 @@
+*.db
+*.db-wal
+*.db-shm
+CLAUDE.local.md
+.claude/settings.local.json

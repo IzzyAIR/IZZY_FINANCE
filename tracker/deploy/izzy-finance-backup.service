@@ -1,0 +1,10 @@
+[Unit]
+Description=IzzyFinance: резервная копия базы
+
+[Service]
+Type=oneshot
+User=izzyfin
+Group=izzyfin
+WorkingDirectory=/opt/izzy-finance
+UMask=0077
+ExecStart=/opt/izzy-finance/.venv/bin/python -m finance.backup /opt/izzy-finance/backups

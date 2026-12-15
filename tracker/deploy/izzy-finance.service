@@ -1,0 +1,23 @@
+[Unit]
+Description=IzzyFinance: Telegram-бот + Mini App учёта финансов
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=izzyfin
+Group=izzyfin
+WorkingDirectory=/opt/izzy-finance
+ExecStart=/opt/izzy-finance/.venv/bin/python -m finance.main
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/izzy-finance/data /opt/izzy-finance/backups
+MemoryMax=300M
+
+[Install]
+WantedBy=multi-user.target

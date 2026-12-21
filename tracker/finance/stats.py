@@ -385,3 +385,14 @@ def dashboard(conn: sqlite3.Connection, d: date | None = None) -> dict:
         "settings": {k: get_setting(conn, k) for k in ("usd_rate", "salary_main", "salary_mid", "tracking_start",
                                                           "opening_balance")},
     }
+
+
+def bank_queue(conn: sqlite3.Connection) -> list[dict]:
+    """Операции из банка, которые ждут разбора (status='new'), по дате."""
+    return [dict(r) for r in conn.execute("SELECT * FROM bank_ops WHERE status = 'new' ORDER BY op_date, id")]
+
+
+def bank_rules(conn: sqlite3.Connection) -> list[dict]:
+    """Правила по получателю: самый длинный фрагмент — первым (он и срабатывает)."""
+    rows = [dict(r) for r in conn.execute("SELECT * FROM bank_rules")]
+    return sorted(rows, key=lambda r: (-len(r["pattern"]), r["pattern"]))

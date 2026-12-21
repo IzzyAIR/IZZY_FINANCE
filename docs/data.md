@@ -19,8 +19,13 @@
 | `goal_moves` | Движения по целям: ручные пополнения/снятия и полученные платежи | `goal` (`goals.key`), `moved_on`, `amount` (может быть < 0), `note`, `obligation_id` (каскадное удаление) |
 | `members` | Зрители | `user_id` (Telegram ID), `name`, `username`, `role` (только `viewer`), `added_at`, `expires_at` (NULL — бессрочно) |
 | `invites` | Приглашения на просмотр | `code`, `created_at`, `expires_at` (сутки), `used_by`, `used_at`, `access_days` (NULL — бессрочно) |
+| `bank_ops` | Операции из выгрузки банка (Дзен-мани) | `uid` (ключ строки, уникален), `op_date`, `account`, `to_account` (у перевода между своими счетами), `payee`, `amount` (> 0), `direction` (`out` / `in`), `zen_category`, `comment`, `status` (`new` — ждёт разбора, `done` — связана с записями, `own` — свой перевод, `ignored` — блокировка с возвратом или пропущена), `import_id` (номер загрузки), `created_at` |
+| `bank_links` | Связь операции банка с записями | `bank_op_id` (каскадное удаление), `target` (`expense` / `income` / `obligation`), `target_id`, `amount`, `created` (1 — запись сделана из операции, её удаляет «Отменить загрузку») |
+| `bank_rules` | Правила по получателю | `pattern` (фрагмент получателя без города, уникален), `action` (`category` / `own` / `ignore` / `salary` / `income`), `category`, `income_kind`, `created_at` |
 
-Индексы: `expenses(spent_on)`, `obligations(due_on)`, `incomes(received_on)`, уникальный `incomes(payday)` для зарплат.
+Индексы: `expenses(spent_on)`, `obligations(due_on)`, `incomes(received_on)`, уникальный `incomes(payday)` для зарплат,
+`bank_ops(op_date)`, `bank_ops(status)`, `bank_links(target, target_id)`. Как разбираются операции банка — `logic.md`,
+раздел «Импорт из банка».
 
 Виды платежей (`obligations.kind`) из стартовых данных: `tuition` (учёба), `debt` (долги), `gyap…` (взносы гапа),
 `payout` (выплата гапа, `direction='in'`), `fund` (фонд учёбы); добавленные вручную — `custom`.
@@ -58,11 +63,12 @@
   пережить любую выкладку. Если без этого нельзя — сначала копия базы и отдельное согласование.
 
 Уже добавлено: `members.expires_at`, `invites.access_days` (30.11.2026); `categories.archived` и таблица `goals`
-(01.12.2026; если `goals` пуста, при старте в неё переносятся три цели из `settings`); `categories.monthly` (04.12.2026).
+(01.12.2026; если `goals` пуста, при старте в неё переносятся три цели из `settings`); `categories.monthly` (04.12.2026);
+таблицы `bank_ops`, `bank_links`, `bank_rules` (импорт из банка, на сервер ещё не выложены).
 
 ## Сохранность данных
 
 - Перед каждой выкладкой — ручная копия `backups/pre-deploy-ГГГГММДД-ЧЧММСС.db` с подсчётом строк до и после
   (команда — в [deploy.md](deploy.md#выкладка)).
 - Ночная копия в 03:45, 14 штук; копия владельцу в Telegram по воскресеньям.
-- Код удаляет записи только по прямому действию владельца (кнопка, `/undo`, API `DELETE`).
+- Код удаляет записи только по прямому действию владельца (кнопка, `/undo`, API `DELETE`, «Отменить загрузку» из банка).

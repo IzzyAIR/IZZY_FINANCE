@@ -96,6 +96,46 @@ CREATE TABLE IF NOT EXISTS invites (
     used_by    INTEGER,
     used_at    TEXT
 );
+-- Импорт из банка (выгрузка CSV Дзен-мани): операции по картам. uid — ключ строки выгрузки, повторная загрузка
+-- того же периода записей не создаёт. status: new — ждёт разбора, done — связана с записями, own — перевод между
+-- своими картами, ignored — блокировка с возвратом или пропущена владельцем.
+CREATE TABLE IF NOT EXISTS bank_ops (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid          TEXT NOT NULL UNIQUE,
+    op_date      TEXT NOT NULL,
+    account      TEXT NOT NULL,
+    to_account   TEXT NOT NULL DEFAULT '',
+    payee        TEXT NOT NULL DEFAULT '',
+    amount       INTEGER NOT NULL CHECK (amount > 0),
+    direction    TEXT NOT NULL CHECK (direction IN ('out', 'in')),
+    zen_category TEXT NOT NULL DEFAULT '',
+    comment      TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'done', 'own', 'ignored')),
+    import_id    INTEGER NOT NULL,
+    created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bank_ops_date ON bank_ops(op_date);
+CREATE INDEX IF NOT EXISTS idx_bank_ops_status ON bank_ops(status);
+-- Связь операции банка с записями. created = 1 — запись сделана из операции (загрузкой или разбором):
+-- «Отменить загрузку» её удаляет (отметку платежа — снимает); 0 — запись была раньше и только связана.
+CREATE TABLE IF NOT EXISTS bank_links (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    bank_op_id INTEGER NOT NULL REFERENCES bank_ops(id) ON DELETE CASCADE,
+    target     TEXT NOT NULL CHECK (target IN ('expense', 'income', 'obligation')),
+    target_id  INTEGER NOT NULL,
+    amount     INTEGER NOT NULL,
+    created    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_bank_links_target ON bank_links(target, target_id);
+-- Правила по получателю: pattern — фрагмент нормализованного получателя, побеждает самый длинный.
+CREATE TABLE IF NOT EXISTS bank_rules (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern     TEXT NOT NULL UNIQUE,
+    action      TEXT NOT NULL CHECK (action IN ('category', 'own', 'ignore', 'salary', 'income')),
+    category    TEXT REFERENCES categories(key),
+    income_kind TEXT,
+    created_at  TEXT NOT NULL
+);
 """
 
 

@@ -23,7 +23,7 @@ os.environ.pop("DEV_NO_AUTH", None)
 from finance import service  # noqa: E402
 from finance.db import connect, init_db  # noqa: E402
 from finance.parsing import aliases_from_rows, parse_amount, parse_expense  # noqa: E402
-from finance.stats import dashboard, expense_rows, pay_period  # noqa: E402
+from finance.stats import bank_candidates, dashboard, expense_rows, pay_period  # noqa: E402
 from finance import web  # noqa: E402
 from finance.web import validate_init_data  # noqa: E402
 
@@ -576,14 +576,14 @@ class BankImportTest(unittest.TestCase):
             service.add_bank_rule(conn, "shop demo", "category", "groceries")
             with self.assertRaises(service.Invalid):
                 service.add_bank_rule(conn, "P2P CARD A TO OTHER", "category", "family")
-            service.add_bank_rule(conn, "P2P CARD A TO OTHER", "own")  # «свой перевод» для P2P — можно
+            service.add_bank_rule(conn, "P2P CARD A TO OTHER", "own", direction="out")  # «свой перевод» для P2P — можно
             s = service.import_bank_csv(conn, zen_csv(zen_out("2026-12-08", "SHOP DEMO>CITY UZ", 100_500),
                                                       zen_in("2026-12-08", "DEMOBANK>Cashback", 1_700),
                                                       zen_out("2026-12-09", "P2P CARD A TO OTHER", 300_000)))
             e = conn.execute("SELECT * FROM expenses").fetchone()
             i = conn.execute("SELECT * FROM incomes").fetchone()
             ops = self.ops(conn)
-        self.assertEqual(s["by_rules"], 3)
+        self.assertEqual((s["by_rules"], s["own"]), (2, 1))
         self.assertEqual((e["category"], e["amount"], e["spent_on"]), ("groceries", 100_500, "2026-12-08"))
         self.assertEqual((i["kind"], i["amount"]), ("refund", 1_700))
         self.assertEqual(ops["P2P CARD A TO OTHER"]["status"], "own")
@@ -613,8 +613,8 @@ class BankImportTest(unittest.TestCase):
             self.assertEqual(service.bank_to_income(conn, op["id"], "salary"), sid)
             self.assertEqual(service.get_income(conn, sid)["amount"], 8_200_000)
             service.undo_bank_import(conn, s["import_id"])
-            # прежняя отметка выплаты остаётся
-            self.assertEqual(service.get_income(conn, sid)["amount"], 8_200_000)
+            # прежняя отметка выплаты восстановлена
+            self.assertEqual(service.get_income(conn, sid)["amount"], 7_900_000)
 
     def test_split_obligations_and_fee(self):
         with connect() as conn:
@@ -658,6 +658,328 @@ class BankImportTest(unittest.TestCase):
         self.assertEqual(undo["expenses"], 1)
         self.assertEqual(left, [manual])  # запись, которую ввели вручную, осталась
         self.assertEqual(ops, 0)
+
+    def spent(self, conn):
+        return sorted((r["category"], r["amount"]) for r in conn.execute("SELECT * FROM expenses"))
+
+    def test_import_number_never_repeats(self):
+        data = zen_csv(zen_out("2026-12-08", "SHOP DEMO", 100_000))
+        with connect() as conn:
+            first = service.import_bank_csv(conn, data)["import_id"]
+            service.undo_bank_import(conn, first)
+            self.assertNotEqual(service.import_bank_csv(conn, data)["import_id"], first)
+            with self.assertRaises(service.NotFound):  # старая кнопка не отменяет новую загрузку
+                service.undo_bank_import(conn, first)
+
+    def test_reopen_restores_replaced_salary(self):
+        with connect() as conn:
+            sid = service.record_salary(conn, date(2026, 12, 15), 7_900_000, date(2026, 12, 15), "план")
+            service.import_bank_csv(conn, zen_csv(zen_in("2026-12-16", "EMPLOYER BANK", 5_000_000)))
+            op = service_queue(conn)[0]
+            service.bank_to_income(conn, op["id"], "salary")
+            service.bank_reopen(conn, op["id"])
+            i = service.get_income(conn, sid)
+            self.assertEqual((i["amount"], i["received_on"], i["note"]), (7_900_000, "2026-12-15", "план"))
+
+    def test_match_skips_cash_and_small_amounts(self):
+        with connect() as conn:
+            service.add_expense(conn, 45_000, "food", "cash", "", date(2026, 12, 8))
+            service.add_expense(conn, 1_000, "food", "card", "", date(2026, 12, 8))
+            s = service.import_bank_csv(conn, zen_csv(zen_out("2026-12-10", "TAXI DEMO", 45_000),
+                                                      zen_out("2026-12-10", "KIOSK DEMO", 2_500)))
+        self.assertEqual((s["linked"], s["queue"]), (0, 2))
+
+    def test_changed_row_is_not_loaded_twice(self):
+        with connect() as conn:
+            service.add_bank_rule(conn, "SHOP DEMO", "category", "groceries")
+            service.import_bank_csv(conn, zen_csv(zen_out("2026-12-08", "SHOP DEMO", 100_000)))
+            again = service.import_bank_csv(conn, zen_csv(zen_out("2026-12-08", "SHOP DEMO>CITY UZ", 100_000)))
+            renamed = service.import_bank_csv(conn, zen_csv(zen_out("2026-12-08", "SHOP DEMO>CITY UZ", 100_000, "NEW NAME")))
+            self.assertEqual((again["added"], renamed["added"], self.spent(conn)), (0, 0, [("groceries", 100_000)]))
+            # прежняя строка на месте — значит, это вторая покупка
+            both = service.import_bank_csv(conn, zen_csv(zen_out("2026-12-08", "SHOP DEMO>CITY UZ", 100_000, "NEW NAME"),
+                                                         zen_out("2026-12-08", "SHOP DEMO>TOWN UZ", 100_000, "NEW NAME")))
+            self.assertEqual(both["added"], 1)
+
+    def test_rule_direction_words_and_transfers(self):
+        with connect() as conn:
+            service.import_bank_csv(conn, zen_csv(zen_in("2026-12-08", "TAXI DEMO", 7_000),
+                                                  zen_out("2026-12-09", "TAXI DEMO", 45_000)))
+            refund, ride = service_queue(conn)
+            service.bank_skip(conn, refund["id"])
+            self.assertEqual(service.bank_remember(conn, refund["id"])[1], 0)  # расходы получателя не выключены
+            self.assertEqual([o["id"] for o in service_queue(conn)], [ride["id"]])
+            service.add_bank_rule(conn, "MARKET", "category", "groceries")
+            service.add_bank_rule(conn, "CLICK", "category", "food")
+            s = service.import_bank_csv(conn, zen_csv(
+                zen_out("2026-12-10", "AVTOMARKET SERVICE", 90_000), zen_out("2026-12-10", "MARKETING DEMO", 80_000),
+                zen_out("2026-12-10", "CLICK P2P CARD A TO OTHER", 3_000_000), zen_out("2026-12-10", "MARKET 24>CITY", 70_000)))
+            self.assertEqual((s["by_rules"], self.spent(conn)), (1, [("groceries", 70_000)]))
+
+    def test_remember_checks_records_and_keeps_returned(self):
+        with connect() as conn:
+            service.add_bank_rule(conn, "SHOP DEMO", "category", "groceries")
+            service.import_bank_csv(conn, zen_csv(
+                zen_out("2026-12-08", "SHOP DEMO", 100_000), zen_out("2026-12-08", "TAXI DEMO", 45_000),
+                zen_out("2026-12-14", "TAXI DEMO", 30_000)))
+            shop = conn.execute("SELECT id FROM expenses").fetchone()[0]
+            service.delete_expense(conn, shop)                               # владелец удалил — само не вернётся
+            service.add_expense(conn, 45_000, "taxi", "card", "", date(2026, 12, 8))  # внёс, пока операция ждала
+            other = next(o for o in service_queue(conn) if o["amount"] == 30_000)
+            service.bank_to_expense(conn, other["id"], "taxi")
+            self.assertEqual(service.bank_remember(conn, other["id"]), ("TAXI DEMO", 1))
+            self.assertEqual(self.spent(conn), [("taxi", 30_000), ("taxi", 45_000)])
+            self.assertEqual([o["payee"] for o in service_queue(conn)], ["SHOP DEMO"])
+
+    def test_early_operations_wait_for_owner(self):
+        from finance.db import get_setting, set_setting
+        with connect() as conn:
+            old = get_setting(conn, "tracking_start", "")
+            set_setting(conn, "tracking_start", "2026-12-01")
+            service.add_bank_rule(conn, "SHOP DEMO", "category", "groceries")
+            s = service.import_bank_csv(conn, zen_csv(zen_out("2026-10-20", "SHOP DEMO", 100_000),
+                                                      zen_out("2026-11-30", "SHOP DEMO", 20_000),  # уже декабрь
+                                                      zen_out("2026-12-08", "SHOP DEMO", 50_000)))
+            set_setting(conn, "tracking_start", old)
+            self.assertEqual((s["early"], s["queue"], self.spent(conn)), (1, 1, [("groceries", 20_000), ("groceries", 50_000)]))
+
+    def test_cancel_needs_payee_and_order(self):
+        from finance.bankimport import classify, read_csv
+        rows, _ = read_csv(zen_csv(zen_out("2026-12-08", "", 50_000), zen_in("2026-12-08", "", 50_000),
+                                   zen_in("2026-12-08", "SHOP DEMO", 60_000), zen_out("2026-12-09", "SHOP DEMO", 60_000)))
+        self.assertEqual(classify(rows), {})
+
+    def test_link_partial_and_many(self):
+        with connect() as conn:
+            loan = service.add_income(conn, 2_400_000, "other", date(2026, 12, 11), "демо")
+            e = service.add_expense(conn, 900_000, "family", "transfer", "", date(2026, 12, 4))
+            ob = service.add_obligation(conn, date(2026, 12, 4), "Тестовый взнос", 700_000)
+            service.mark_obligation(conn, ob, 700_000, date(2026, 12, 4))
+            service.import_bank_csv(conn, zen_csv(
+                zen_out("2026-12-04", "P2P CARD A TO OTHER", 1_603_000),
+                zen_in("2026-12-11", "DEMO P2P", 1_200_000), zen_in("2026-12-11", "DEMO2 P2P", 1_200_000)))
+            out, in1, in2 = service_queue(conn)
+            self.assertEqual({(c["target"], c["id"]) for c in bank_candidates(conn, out)},
+                             {("expense", e), ("obligation", ob)})
+            with self.assertRaises(service.Invalid):  # одной записи не хватает
+                service.bank_link(conn, out["id"], [("expense", e)])
+            service.bank_link(conn, out["id"], [("expense", e), ("obligation", ob)])
+            service.bank_link(conn, in1["id"], [("income", loan)])  # долг пришёл двумя переводами
+            self.assertEqual(bank_candidates(conn, in2)[0]["amount"], 1_200_000)  # остаток записи
+            service.bank_link(conn, in2["id"], [("income", loan)])
+            self.assertEqual((service_queue(conn), bank_candidates(conn, in2)), ([], []))
+            service.bank_reopen(conn, out["id"])  # связь снята, записи и отметка платежа на месте
+            self.assertEqual(service.get_expense(conn, e)["amount"], 900_000)
+            self.assertEqual(service.get_obligation(conn, ob)["done_uzs"], 700_000)
+            self.assertEqual([o["id"] for o in service_queue(conn)], [out["id"]])
+
+    def test_remember_applies_to_queue(self):
+        with connect() as conn:
+            service.import_bank_csv(conn, zen_csv(
+                zen_out("2026-12-08", "SHOP DEMO>CITY UZ", 100_000), zen_out("2026-12-10", "SHOP DEMO>TOWN UZ", 50_000),
+                zen_out("2026-12-10", "CARD A TO SOMEONE", 70_000)))
+            first, second, transfer = service_queue(conn)
+            service.bank_to_expense(conn, first["id"], "groceries")
+            self.assertEqual(service.bank_remember(conn, first["id"]), ("SHOP DEMO", 1))
+            self.assertEqual([o["id"] for o in service_queue(conn)], [transfer["id"]])
+            service.bank_reopen(conn, second["id"])  # запись из операции удалена
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM expenses").fetchone()[0], 1)
+            service.bank_to_expense(conn, transfer["id"], "family")
+            with self.assertRaises(service.Invalid):  # перевод на карту: получателя нет
+                service.bank_remember(conn, transfer["id"])
+
+
+class BankBotTest(unittest.TestCase):
+    """Разбор банка через диспетчер бота: сеть Telegram подменена."""
+
+    @classmethod
+    def setUpClass(cls):
+        from aiogram.client.session.base import BaseSession
+        from finance import bot as bot_module
+
+        class FakeSession(BaseSession):
+            sent: list = []
+            file = b""
+
+            async def close(self):
+                pass
+
+            async def make_request(self, bot, method, timeout=None):
+                from aiogram.types import File, Message
+                self.sent.append(method)
+                name = type(method).__name__
+                if name == "GetFile":
+                    return File(file_id="f", file_unique_id="u", file_path="x.csv")
+                if name == "AnswerCallbackQuery":
+                    return True
+                return Message(message_id=1000 + len(self.sent), date=1, chat={"id": 42, "type": "private"})
+
+            async def stream_content(self, *args, **kwargs):
+                yield self.file
+
+        cls.bot, cls.dp = bot_module.build()
+        cls.session = cls.bot.session = FakeSession()
+
+    def setUp(self):
+        BankImportTest.setUp(self)
+        self.session.sent.clear()
+        self.n = 0
+
+    tearDown = BankImportTest.tearDown
+
+    def feed(self, **event):
+        import asyncio
+        from aiogram.types import Update
+        self.n += 1
+        update = Update.model_validate({"update_id": self.n, **event}, context={"bot": self.bot})
+        before = len(self.session.sent)
+        asyncio.run(self.dp.feed_update(self.bot, update))
+        return self.session.sent[before:]
+
+    def msg(self, user=42, **fields):
+        return {"message_id": 1, "date": 1, "chat": {"id": user, "type": "private"},
+                "from": {"id": user, "is_bot": False, "first_name": "T"}, **fields}
+
+    def say(self, text, user=42, **fields):
+        return self.feed(message=self.msg(user, text=text, **fields))
+
+    def upload(self, data, user=42, name="zen.csv"):
+        self.session.file = data
+        return self.feed(message=self.msg(user, document={"file_id": "f", "file_unique_id": "u", "file_name": name,
+                                                         "file_size": len(data)}))
+
+    def tap(self, data):
+        self.assertLessEqual(len(data.encode()), 64)
+        return self.feed(callback_query={"id": "1", "from": {"id": 42, "is_bot": False, "first_name": "T"},
+                                         "chat_instance": "1", "data": data, "message": self.msg(text="карточка")})
+
+    def buttons(self, calls):
+        """Подпись → данные кнопки последнего сообщения с клавиатурой."""
+        for m in reversed(calls):
+            kb = getattr(m, "reply_markup", None)
+            if hasattr(kb, "inline_keyboard"):
+                return {b.text: b.callback_data for row in kb.inline_keyboard for b in row}
+        return {}
+
+    def press(self, calls, label):
+        data = next(d for t, d in self.buttons(calls).items() if label in t)
+        return self.tap(data)
+
+    def rows(self, sql):
+        with connect() as conn:
+            return [tuple(r) for r in conn.execute(sql)]
+
+    def test_upload_sort_remember_undo(self):
+        calls = self.upload(zen_csv(zen_out("2026-12-08", "SHOP <DEMO>", 100_000), zen_out("2026-12-09", "SHOP <DEMO>", 50_000),
+                                    zen_out("2026-12-10", "P2P CARD A TO OTHER", 300_000),
+                                    zen_in("2026-12-15", "EMPLOYER BANK", 8_000_000)))
+        summary = calls
+        self.assertIn("нужно разобрать: <b>4</b>", calls[-1].text)
+        card = self.press(calls, "Разобрать")
+        self.assertIn("SHOP &lt;DEMO&gt;", card[0].text)
+        done = self.press(card, "Продукты")
+        done = self.press(done, "Всегда так")
+        self.assertIn("Ещё разложил операций: 1", done[0].text)
+        card = self.press(done, "Дальше")
+        self.assertIn("P2P CARD A TO OTHER", card[-2].text)
+        done = self.press(card, "Помощь родным")
+        self.assertFalse(any("Всегда так" in b for b in self.buttons(done)))  # перевод — без правила
+        card = self.press(done, "Вернуть")
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM expenses"), [(2,)])
+        card = self.press(card, "Позже")
+        done = self.press(card, "Зарплата")
+        self.assertEqual(self.rows("SELECT kind, payday, amount FROM incomes"), [("salary", "2026-12-15", 8_000_000)])
+        again = self.press(card, "Зарплата")  # старая кнопка
+        self.assertTrue(again[-1].show_alert)
+        ask = self.press(summary, "Отменить загрузку")
+        self.press(ask, "Да, отменить")
+        self.assertEqual(self.rows("SELECT (SELECT COUNT(*) FROM expenses), (SELECT COUNT(*) FROM incomes),"
+                                   " (SELECT COUNT(*) FROM bank_ops)"), [(0, 0, 0)])
+
+    def test_split_by_reply(self):
+        with connect() as conn:
+            ob = service.add_obligation(conn, date(2026, 12, 4), "Тестовый долг", 700_000)
+        card = self.press(self.upload(zen_csv(zen_out("2026-12-04", "P2P CARD A TO OTHER", 1_603_000))), "Разобрать")
+        prompt = self.press(card, "Разделить")[0]
+        self.assertIn(f"#{ob}", prompt.text)
+        src = {**self.msg(text=prompt.text), "from": {"id": self.bot.id, "is_bot": True, "first_name": "B"}}
+        bad = self.say(f"900к непонятно\n#{ob}", reply_to_message=src)
+        self.assertIn("Не понял категорию", bad[0].text)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM expenses"), [(0,)])
+        self.say(f"900к родным\n#{ob}", reply_to_message=src)
+        self.assertEqual(self.rows("SELECT category, amount FROM expenses"), [("family", 903_000)])
+        self.assertEqual(self.rows(f"SELECT done_uzs FROM obligations WHERE id = {ob}"), [(700_000,)])
+
+    def test_link_and_payment_screens(self):
+        with connect() as conn:
+            ob = service.add_obligation(conn, date(2026, 12, 20), "Тестовый взнос", 990_000)
+            service.add_expense(conn, 900_000, "family", "transfer", "", date(2026, 12, 4))
+            service.add_expense(conn, 700_000, "family", "transfer", "", date(2026, 12, 4))
+        card = self.press(self.upload(zen_csv(zen_out("2026-12-04", "P2P CARD A TO OTHER", 1_603_000),
+                                              zen_out("2026-12-19", "P2P CARD A TO OTHER", 1_000_000))), "Разобрать")
+        menu = self.press(card, "Уже записано")
+        menu = self.press(menu, "900 000")
+        self.assertFalse(any("Связать" in b for b in self.buttons(menu)))
+        menu = self.press(menu, "700 000")
+        done = self.press(menu, "Связать")
+        self.assertEqual(self.rows("SELECT COUNT(*), SUM(created) FROM bank_links"), [(2, 0)])
+        card = self.press(done, "Дальше")
+        self.press(self.press(card, "Платёж"), "Тестовый взнос")
+        self.assertEqual(self.rows(f"SELECT done_on, done_uzs FROM obligations WHERE id = {ob}"), [("2026-12-19", 1_000_000)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM expenses"), [(2,)])
+
+    def test_manual_entry_warns_about_bank(self):
+        from finance.stats import today
+        d = today().isoformat()
+        self.upload(zen_csv(zen_out(d, "TAXI DEMO", 45_500)))
+        ask = self.say("45к такси")
+        self.assertIn("уже пришла из банка", ask[0].text)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM expenses"), [(0,)])
+        self.press(ask, "это она")  # операция ждала разбора: стала тратой с банковской суммой
+        self.assertEqual(self.rows("SELECT category, amount FROM expenses"), [("taxi", 45_500)])
+        self.press(self.say("45к такси"), "это она")  # уже записана — второй раз не пишется
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM expenses"), [(1,)])
+        self.press(self.say("45к такси"), "другая")
+        self.say("45к такси нал")  # наличных в банке нет — без вопроса
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM expenses"), [(3,)])
+
+    def test_hidden_partial_and_stale_buttons(self):
+        from finance.stats import today
+        d = today().isoformat()
+        with connect() as conn:
+            ob = service.add_obligation(conn, date(2026, 12, 20), "Тестовый взнос", 990_000)
+            service.mark_obligation(conn, ob, 1_000_000, date(2026, 12, 9))
+        self.assertTrue(self.tap(f"ob:{ob}")[-1].show_alert)  # старая кнопка не переписывает оплату
+        self.assertEqual(self.rows(f"SELECT done_on, done_uzs FROM obligations WHERE id = {ob}"), [("2026-12-09", 1_000_000)])
+        self.upload(zen_csv(zen_out("2026-12-04", "P2P CARD A TO OTHER", 1_600_000), zen_out(d, "TAXI DEMO", 45_000)))
+        with connect() as conn:
+            big, ride = sorted(service_queue(conn), key=lambda o: -o["amount"])
+            ids = service.bank_split(conn, big["id"], [(900_000, "family", ""), (700_000, "food", "")])
+            service.delete_expense(conn, ids[1])
+        home = self.say("/bank")
+        self.assertIn("900 000", self.press(home, "900 000 из 1 600 000")[0].text)
+        ask = self.say("45к такси")
+        self.tap(f"bx:{ride['id']}:ign")
+        self.assertIn("изменилась", self.press(ask, "это она")[0].text)  # операция уже не учитывается
+        hidden = self.press(self.say("/bank"), "Не учтены")
+        self.assertIn("TAXI DEMO", hidden[0].text)
+        self.press(hidden, "45 000")
+        ask = self.say("45к такси")
+        self.press(ask, "другая")
+        again = self.press(ask, "другая")  # двойное нажатие не затирает подтверждение
+        self.assertEqual([type(c).__name__ for c in again], ["AnswerCallbackQuery"])
+
+    def test_bad_file_viewer_and_morning(self):
+        from finance.bot import morning_text
+        self.assertIn("не изменилось", self.upload(b"a;b\n1;2\n")[-1].text)
+        self.assertIn("не изменилось", self.upload(b"date;payee\n1;a\rb\n")[-1].text)  # csv.Error
+        self.assertIn("только выгрузку CSV", self.upload(b"x", name="photo.pdf")[-1].text)
+        self.assertEqual(self.upload(zen_csv(zen_out("2026-12-08", "SHOP", 100_000)), user=777), [])  # чужой
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM bank_ops"), [(0,)])
+        self.assertNotIn("/bank", morning_text(date(2026, 12, 10))[0])
+        self.upload(zen_csv(zen_out("2026-12-08", "SHOP", 100_000)))
+        self.assertIn("Из банка не разобрано: 1", morning_text(date(2026, 12, 10))[0])
+        self.assertIn("Нужно разобрать: <b>1</b>", self.say("/bank")[0].text)
 
 
 def service_queue(conn):

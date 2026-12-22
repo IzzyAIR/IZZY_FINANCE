@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import sqlite3
 from datetime import date, timedelta
 
 from . import bankimport
+from .bankimport import is_transfer, rule_matches, same_amount
 from .db import now_iso, set_setting
-from .stats import bank_rules, nearest_payday, obligation_dict, paydays_in_month, today, usd_rate
+from .stats import bank_rules, nearest_payday, obligation_dict, paydays_in_month, today, tracked_from, usd_rate
 
 METHODS = {"card": "Карта", "cash": "Наличные", "transfer": "Перевод"}
 
@@ -351,11 +353,6 @@ CASHBACK = ("CASHBACK", "КЕШБЭК", "КЭШБЭК", "КЕШБЕК", "КЭШ�
 RULE_ACTIONS = ("category", "own", "ignore", "salary", "income")
 
 
-def _close(op_amount: int, rec_amount: int) -> bool:
-    """Сумма операции банка и записи совпадают с точностью до комиссии и округления: до 1,2 % или 1 500 сум."""
-    return abs(op_amount - rec_amount) <= max(0.012 * rec_amount, 1500)
-
-
 def _bank_op(conn: sqlite3.Connection, op_id: int) -> sqlite3.Row:
     row = conn.execute("SELECT * FROM bank_ops WHERE id = ?", (op_id,)).fetchone()
     if row is None:
@@ -372,20 +369,21 @@ def _new_op(conn: sqlite3.Connection, op_id: int, direction: str | None = None) 
     return op
 
 
-def _link(conn: sqlite3.Connection, op_id: int, target: str, target_id: int, amount: int, created: bool) -> None:
-    conn.execute("INSERT INTO bank_links(bank_op_id, target, target_id, amount, created) VALUES (?, ?, ?, ?, ?)",
-                 (op_id, target, target_id, int(amount), int(created)))
+def _link(conn: sqlite3.Connection, op_id: int, target: str, target_id: int, amount: int, created: bool,
+          prev: dict | None = None) -> None:
+    conn.execute("INSERT INTO bank_links(bank_op_id, target, target_id, amount, created, prev) VALUES (?, ?, ?, ?, ?, ?)",
+                 (op_id, target, target_id, int(amount), int(created), json.dumps(prev) if prev else None))
     conn.execute("UPDATE bank_ops SET status = 'done' WHERE id = ?", (op_id,))
 
 
 def _release(conn: sqlite3.Connection, target: str, target_id: int) -> None:
-    """Запись удалена или отметка снята: связь убирается, операция без связей снова ждёт разбора."""
+    """Запись удалена или отметка снята: связь убирается, операция без связей снова ждёт разбора владельцем."""
     ops = [r[0] for r in conn.execute("SELECT bank_op_id FROM bank_links WHERE target = ? AND target_id = ?",
                                       (target, target_id))]
     if not ops:
         return
     conn.execute("DELETE FROM bank_links WHERE target = ? AND target_id = ?", (target, target_id))
-    conn.executemany("UPDATE bank_ops SET status = 'new' WHERE id = ? AND status = 'done'"
+    conn.executemany("UPDATE bank_ops SET status = 'new', held = 1 WHERE id = ? AND status = 'done'"
                      " AND NOT EXISTS (SELECT 1 FROM bank_links WHERE bank_op_id = bank_ops.id)", [(i,) for i in ops])
 
 
@@ -394,25 +392,28 @@ def _note(op: sqlite3.Row) -> str:
 
 
 def _method(op: sqlite3.Row) -> str:
-    return "transfer" if "P2P" in op["payee"] else "card"
+    return "transfer" if is_transfer(op["payee"]) else "card"
 
 
 def import_bank_csv(conn: sqlite3.Connection, data: bytes) -> dict:
     """Загрузить выгрузку: новые строки в bank_ops, затем разбор. Ошибка формата — bankimport.FormatError, без записи."""
     rows, skipped = bankimport.read_csv(data)
     known = {r[0] for r in conn.execute("SELECT uid FROM bank_ops")}
-    fresh = [r for r in rows if r.uid not in known]
-    import_id = int(conn.execute("SELECT COALESCE(MAX(import_id), 0) + 1 FROM bank_ops").fetchone()[0])
+    fresh = _refresh_changed(conn, rows, [r for r in rows if r.uid not in known])
+    # номер загрузки — из счётчика id операций: после отмены он не повторяется, и старая кнопка не отменит новую загрузку
+    seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'bank_ops'").fetchone()
+    import_id = int(seq[0] if seq else 0) + 1
+    start = tracked_from(conn)
     status = bankimport.classify(fresh)
     now = now_iso()
     conn.executemany(
         "INSERT INTO bank_ops(uid, op_date, account, to_account, payee, amount, direction, zen_category, comment,"
-        " status, import_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " status, zen_created, held, import_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [(r.uid, r.op_date.isoformat(), r.account, r.to_account, r.payee[:120], r.amount,
           "in" if r.kind == "in" else "out", r.zen_category[:60], r.comment[:200], status.get(r.uid, "new"),
-          import_id, now) for r in fresh])
-    linked = _match_records(conn, import_id)
-    by_rules = _apply_rules(conn, import_id)
+          r.created, int(r.op_date.isoformat() < start), import_id, now) for r in fresh])
+    linked = _match_records(conn, _queue(conn, import_id))
+    _apply_rules(conn, [op for op in _queue(conn, import_id) if not op["held"]])
     counts = dict(conn.execute("SELECT status, COUNT(*) FROM bank_ops WHERE import_id = ? GROUP BY status",
                                (import_id,)).fetchall())
     accounts: dict[str, str] = {}
@@ -422,20 +423,56 @@ def import_bank_csv(conn: sqlite3.Connection, data: bytes) -> dict:
                 accounts[acc] = r.op_date.isoformat()
     return {
         "import_id": import_id, "rows": len(rows), "known": len(rows) - len(fresh), "added": len(fresh),
-        "own": counts.get("own", 0), "ignored": counts.get("ignored", 0), "linked": linked, "by_rules": by_rules,
-        "queue": counts.get("new", 0), "skipped": skipped,
+        "own": counts.get("own", 0), "ignored": counts.get("ignored", 0), "linked": linked,
+        "by_rules": counts.get("done", 0) - linked, "queue": counts.get("new", 0), "skipped": skipped,
+        "early": conn.execute("SELECT COUNT(*) FROM bank_ops WHERE import_id = ? AND status = 'new' AND op_date < ?",
+                              (import_id, start)).fetchone()[0],
         "period": [min(r.op_date for r in rows).isoformat(), max(r.op_date for r in rows).isoformat()] if rows else None,
         "accounts": accounts,
     }
 
 
-def _match_records(conn: sqlite3.Connection, import_id: int) -> int:
-    """Шаг 4: связать новые операции с записями, которых ещё нет в bank_links (трата, оплаченный платёж, поступление).
+def _queue(conn: sqlite3.Connection, import_id: int) -> list[sqlite3.Row]:
+    return conn.execute("SELECT * FROM bank_ops WHERE import_id = ? AND status = 'new' ORDER BY op_date, id",
+                        (import_id,)).fetchall()
 
-    ±3 дня, сумма — _close. Пары подбираются по ближайшей дате, затем по меньшей разнице суммы: так две одинаковые
+
+def _refresh_changed(conn: sqlite3.Connection, rows: list[bankimport.Row],
+                     fresh: list[bankimport.Row]) -> list[bankimport.Row]:
+    """Операция уже загружена, но в Дзен-мани у неё сменилось название счёта или получатель: обновить ключ, не задвоить.
+
+    Та же операция — прежний ключ пропал из файла, хотя файл охватывает её дату; совпали createdDate, направление и
+    сумма, дата — до трёх дней, и не изменилось хотя бы одно из двух: счёт или получатель. → действительно новые строки.
+    """
+    if not fresh:
+        return fresh
+    uids = {r.uid for r in rows}
+    lo, hi = min(r.op_date for r in rows).isoformat(), max(r.op_date for r in rows).isoformat()
+    gone: dict[tuple, list[sqlite3.Row]] = {}
+    for op in conn.execute("SELECT * FROM bank_ops WHERE zen_created <> '' AND op_date BETWEEN ? AND ?", (lo, hi)):
+        if op["uid"] not in uids:
+            gone.setdefault((op["zen_created"], op["direction"], op["amount"]), []).append(op)
+    new = []
+    for r in fresh:
+        old = gone.get((r.created, "in" if r.kind == "in" else "out", r.amount), [])
+        op = next((o for o in old if abs((date.fromisoformat(o["op_date"]) - r.op_date).days) <= MATCH_DAYS
+                   and (o["account"] == r.account or bankimport.payee_key(o["payee"]) == bankimport.payee_key(r.payee))),
+                  None)
+        if op is None:
+            new.append(r)
+            continue
+        old.remove(op)
+        conn.execute("UPDATE bank_ops SET uid = ?, account = ?, to_account = ?, payee = ? WHERE id = ?",
+                     (r.uid, r.account, r.to_account, r.payee[:120], op["id"]))
+    return new
+
+
+def _match_records(conn: sqlite3.Connection, ops: list[sqlite3.Row]) -> int:
+    """Шаг 4: связать операции с записями, которых ещё нет в bank_links (трата, оплаченный платёж, поступление).
+
+    Наличные не подходят: в банке их нет. ±3 дня, сумма — same_amount. Пары подбираются по ближайшей дате, затем по меньшей разнице суммы: так две одинаковые
     траты одного дня связываются с двумя операциями, а не остаются в очереди.
     """
-    ops = conn.execute("SELECT * FROM bank_ops WHERE import_id = ? AND status = 'new'", (import_id,)).fetchall()
     if not ops:
         return 0
     lo = (date.fromisoformat(min(o["op_date"] for o in ops)) - timedelta(days=MATCH_DAYS)).isoformat()
@@ -443,7 +480,8 @@ def _match_records(conn: sqlite3.Connection, import_id: int) -> int:
     unlinked = "NOT EXISTS (SELECT 1 FROM bank_links l WHERE l.target = '{t}' AND l.target_id = x.id)"
     records = {
         "out": [("expense", r) for r in conn.execute(
-            "SELECT id, spent_on AS d, amount AS a FROM expenses x WHERE spent_on BETWEEN ? AND ? AND "
+            "SELECT id, spent_on AS d, amount AS a FROM expenses x WHERE method <> 'cash'"
+            " AND spent_on BETWEEN ? AND ? AND "
             + unlinked.format(t="expense"), (lo, hi))]
         + [("obligation", r) for r in conn.execute(
             "SELECT id, done_on AS d, done_uzs AS a FROM obligations x WHERE direction = 'out' AND done_on IS NOT NULL"
@@ -457,7 +495,7 @@ def _match_records(conn: sqlite3.Connection, import_id: int) -> int:
         d = date.fromisoformat(op["op_date"])
         for target, r in records[op["direction"]]:
             days = abs((date.fromisoformat(r["d"]) - d).days)
-            if days <= MATCH_DAYS and _close(op["amount"], r["a"]):
+            if days <= MATCH_DAYS and same_amount(op["amount"], r["a"]):
                 pairs.append((days, abs(op["amount"] - r["a"]) / r["a"], op["id"], target, r["id"]))
     taken_ops: set[int] = set()
     taken: set[tuple[str, int]] = set()
@@ -471,25 +509,26 @@ def _match_records(conn: sqlite3.Connection, import_id: int) -> int:
     return len(taken_ops)
 
 
-def _apply_rules(conn: sqlite3.Connection, import_id: int) -> int:
-    """Шаг 5: кешбэк — поступлением «Возврат», остальное — по правилу с самым длинным фрагментом получателя."""
+def _find_rule(rules: list[dict], op: sqlite3.Row) -> dict | None:
+    """Правило для операции: то же направление, самое длинное начало получателя (rules уже отсортированы)."""
+    return next((r for r in rules if r["direction"] == op["direction"] and rule_matches(r["pattern"], op["payee"])), None)
+
+
+def _apply_rules(conn: sqlite3.Connection, ops: list[sqlite3.Row]) -> None:
+    """Шаг 5: кешбэк — поступлением «Возврат», остальное — по правилу."""
     rules = bank_rules(conn)
-    done = 0
-    for op in conn.execute("SELECT * FROM bank_ops WHERE import_id = ? AND status = 'new' ORDER BY op_date, id",
-                           (import_id,)).fetchall():
+    for op in ops:
         if op["direction"] == "in" and any(w in op["payee"] for w in CASHBACK):
             income_id = add_income(conn, op["amount"], "refund", date.fromisoformat(op["op_date"]), "кешбэк")
             _link(conn, op["id"], "income", income_id, op["amount"], created=True)
-            done += 1
-            continue
-        rule = next((r for r in rules if r["pattern"] in op["payee"]), None)
-        if rule is not None and _apply_rule(conn, op, rule):
-            done += 1
-    return done
+        elif rule := _find_rule(rules, op):
+            _apply_rule(conn, op, rule)
 
 
 def _apply_rule(conn: sqlite3.Connection, op: sqlite3.Row, rule: sqlite3.Row) -> bool:
     action, when = rule["action"], date.fromisoformat(op["op_date"])
+    if action not in ("own", "ignore") and is_transfer(op["payee"]):  # короткое правило подошло к переводу на карту
+        return False
     if action in ("own", "ignore"):
         conn.execute("UPDATE bank_ops SET status = ? WHERE id = ?", ("own" if action == "own" else "ignored", op["id"]))
         return True
@@ -513,7 +552,7 @@ def _apply_rule(conn: sqlite3.Connection, op: sqlite3.Row, rule: sqlite3.Row) ->
             income_id = record_salary(conn, payday, op["amount"], when)
             _link(conn, op["id"], "income", income_id, op["amount"], created=True)
             return True
-        if not rec["linked"] and _close(op["amount"], rec["amount"]):
+        if not rec["linked"] and same_amount(op["amount"], rec["amount"]):
             _link(conn, op["id"], "income", rec["id"], op["amount"], created=False)
             return True
         return False  # выплата уже отмечена другой суммой или связана: заменить сумму, премия или другое — решает владелец
@@ -521,15 +560,18 @@ def _apply_rule(conn: sqlite3.Connection, op: sqlite3.Row, rule: sqlite3.Row) ->
 
 
 def add_bank_rule(conn: sqlite3.Connection, pattern: str, action: str, category: str | None = None,
-                  income_kind: str | None = None) -> int:
-    """Правило по получателю. Для переводов P2P — только «свой перевод» или «пропустить»: получателя в них нет."""
+                  income_kind: str | None = None, direction: str | None = None) -> int:
+    """Правило по получателю и направлению (own и ignore — только с direction: возврат и покупка — разные операции). Для переводов на карту — только «свой перевод» или «пропустить»: получателя в них нет."""
     pattern = bankimport.payee_key(pattern)
     if len(pattern) < 3:
         raise Invalid("Фрагмент получателя — от 3 символов")
     if action not in RULE_ACTIONS:
         raise Invalid("Неизвестное действие правила")
-    if action in ("category", "income", "salary") and "P2P" in pattern:
-        raise Invalid("У переводов P2P нет получателя — правило по категории для них не работает")
+    if action in ("category", "income", "salary") and is_transfer(pattern):
+        raise Invalid("У переводов на карту нет получателя — правило по категории для них не работает")
+    direction = {"category": "out", "income": "in", "salary": "in"}.get(action, direction)
+    if direction not in ("out", "in"):
+        raise Invalid("Укажи направление правила")
     if action == "category":
         _check_category(conn, category or "")
     else:
@@ -540,10 +582,11 @@ def add_bank_rule(conn: sqlite3.Connection, pattern: str, action: str, category:
     else:
         income_kind = None
     conn.execute(
-        "INSERT INTO bank_rules(pattern, action, category, income_kind, created_at) VALUES (?, ?, ?, ?, ?)"
-        " ON CONFLICT(pattern) DO UPDATE SET action = excluded.action, category = excluded.category,"
-        " income_kind = excluded.income_kind", (pattern, action, category, income_kind, now_iso()))
-    return int(conn.execute("SELECT id FROM bank_rules WHERE pattern = ?", (pattern,)).fetchone()[0])
+        "INSERT INTO bank_rules(pattern, direction, action, category, income_kind, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT(pattern, direction) DO UPDATE SET action = excluded.action, category = excluded.category,"
+        " income_kind = excluded.income_kind", (pattern, direction, action, category, income_kind, now_iso()))
+    return int(conn.execute("SELECT id FROM bank_rules WHERE pattern = ? AND direction = ?",
+                            (pattern, direction)).fetchone()[0])
 
 
 def delete_bank_rule(conn: sqlite3.Connection, rule_id: int) -> None:
@@ -572,14 +615,14 @@ def bank_to_income(conn: sqlite3.Connection, op_id: int, kind: str, note: str | 
     if kind == "salary":
         payday = nearest_payday(when)
         rec = conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM bank_links l WHERE l.target = 'income' AND l.target_id = i.id) AS linked"
+            "SELECT i.*, EXISTS (SELECT 1 FROM bank_links l WHERE l.target = 'income' AND l.target_id = i.id) AS linked"
             " FROM incomes i WHERE kind = 'salary' AND payday = ?", (payday.isoformat(),)).fetchone()
         if rec is not None and rec["linked"]:
             raise Invalid("Эта выплата уже связана с другой операцией — это премия или другое поступление?")
-        existed = rec is not None
+        prev = {k: rec[k] for k in ("amount", "received_on", "note")} if rec is not None else None
         income_id = record_salary(conn, payday, op["amount"], when, note)
-        # прежняя отметка выплаты остаётся при отмене загрузки (с суммой из банка), новая — удаляется
-        _link(conn, op_id, "income", income_id, op["amount"], created=not existed)
+        # прежняя отметка выплаты при возврате и отмене загрузки восстанавливается (prev), новая — удаляется
+        _link(conn, op_id, "income", income_id, op["amount"], created=prev is None, prev=prev)
     else:
         income_id = add_income(conn, op["amount"], kind, when, note)
         _link(conn, op_id, "income", income_id, op["amount"], created=True)
@@ -603,7 +646,7 @@ def bank_split(conn: sqlite3.Connection, op_id: int, parts: list[tuple[int, str,
                obligation_ids: list[int] | tuple[int, ...] = ()) -> list[int]:
     """Один расход банка → несколько трат (сумма, категория, комментарий) и оплат платежей.
 
-    Остаток до 1,2 % или 1 500 сум — комиссия: добавляется к первой трате (без трат — к первому платежу).
+    Остаток в пределах same_amount — комиссия: добавляется к первой трате (без трат — к первому платежу).
     """
     op = _new_op(conn, op_id, "out")
     obs = [get_obligation(conn, i) for i in obligation_ids]
@@ -617,7 +660,7 @@ def bank_split(conn: sqlite3.Connection, op_id: int, parts: list[tuple[int, str,
     rest = op["amount"] - total
     if rest < 0:
         raise Invalid(f"Части больше суммы операции на {-rest:,}".replace(",", " "))
-    if not _close(op["amount"], total):
+    if not same_amount(op["amount"], total):
         raise Invalid(f"Не хватает {rest:,} — добавь часть".replace(",", " "))
     when = date.fromisoformat(op["op_date"])
     ids = []
@@ -633,20 +676,39 @@ def bank_split(conn: sqlite3.Connection, op_id: int, parts: list[tuple[int, str,
     return ids
 
 
-def bank_link(conn: sqlite3.Connection, op_id: int, target: str, target_id: int) -> None:
-    """Операция банка уже записана вручную: связать с записью, ничего не создавая."""
-    sql = {"expense": "SELECT amount AS a FROM expenses WHERE id = ?",
-           "income": "SELECT amount AS a FROM incomes WHERE id = ?",
-           "obligation": "SELECT done_uzs AS a FROM obligations WHERE id = ? AND direction = 'out'"
-                         " AND done_on IS NOT NULL"}
-    if target not in sql:
-        raise Invalid("Неизвестный вид записи")
-    op = _new_op(conn, op_id, "in" if target == "income" else "out")
-    if conn.execute(sql[target], (target_id,)).fetchone() is None:
+def bank_link(conn: sqlite3.Connection, op_id: int, targets: list[tuple[str, int]]) -> None:
+    """Операция банка уже записана вручную: связать с записями, ничего не создавая.
+
+    Одна запись — операция может быть её частью (долг пришёл двумя переводами). Несколько записей — вместе они
+    должны дать сумму операции (один перевод записан тремя строками).
+    """
+    op = _new_op(conn, op_id)
+    allowed = ("income",) if op["direction"] == "in" else ("expense", "obligation")
+    if not targets or len(set(targets)) != len(targets) or any(t not in allowed for t, _ in targets):
+        raise Invalid("Неверный набор записей")
+    left = [_unlinked_amount(conn, t, i) for t, i in targets]
+    total = sum(left)
+    if op["amount"] > total and not same_amount(op["amount"], total):
+        raise Invalid(f"Записей не хватает на {op['amount'] - total:,}".replace(",", " "))
+    if len(targets) > 1 and not same_amount(op["amount"], total):
+        raise Invalid(f"Записи больше суммы операции на {total - op['amount']:,}".replace(",", " "))
+    for (target, target_id), amount in zip(targets, left):
+        _link(conn, op_id, target, target_id, op["amount"] if len(targets) == 1 else amount, created=False)
+
+
+def _unlinked_amount(conn: sqlite3.Connection, target: str, target_id: int) -> int:
+    """Сколько от записи ещё не связано с операциями банка. Invalid — если связана целиком."""
+    sql = {"expense": "SELECT amount FROM expenses WHERE id = ?",
+           "income": "SELECT amount FROM incomes WHERE id = ?",
+           "obligation": "SELECT done_uzs FROM obligations WHERE id = ? AND direction = 'out' AND done_on IS NOT NULL"}
+    row = conn.execute(sql[target], (target_id,)).fetchone()
+    if row is None:
         raise NotFound
-    if conn.execute("SELECT 1 FROM bank_links WHERE target = ? AND target_id = ?", (target, target_id)).fetchone():
+    linked = conn.execute("SELECT COALESCE(SUM(amount), 0) FROM bank_links WHERE target = ? AND target_id = ?",
+                          (target, target_id)).fetchone()[0]
+    if linked and same_amount(linked, row[0]) or linked >= row[0]:
         raise Invalid("Эта запись уже связана с другой операцией")
-    _link(conn, op_id, target, target_id, op["amount"], created=False)
+    return int(row[0] - linked)
 
 
 def bank_skip(conn: sqlite3.Connection, op_id: int, own: bool = False, remember: bool = False) -> None:
@@ -654,7 +716,57 @@ def bank_skip(conn: sqlite3.Connection, op_id: int, own: bool = False, remember:
     op = _new_op(conn, op_id)
     conn.execute("UPDATE bank_ops SET status = ? WHERE id = ?", ("own" if own else "ignored", op_id))
     if remember:
-        add_bank_rule(conn, op["payee"], "own" if own else "ignore")
+        add_bank_rule(conn, op["payee"], "own" if own else "ignore", direction=op["direction"])
+
+
+def bank_remember(conn: sqlite3.Connection, op_id: int) -> tuple[str, int]:
+    """«Запомнить»: правило по тому, как разобрана операция, и сразу — к операциям этого получателя в очереди.
+
+    Сначала — сверка с записями (шаг 4): трату могли внести, пока операция ждала. Операции, которые владелец вернул
+    в очередь, не трогаются. → (получатель, сколько разобрано).
+    """
+    op = _bank_op(conn, op_id)
+    links = conn.execute("SELECT * FROM bank_links WHERE bank_op_id = ?", (op_id,)).fetchall()
+    if op["status"] == "ignored":
+        rule_id = add_bank_rule(conn, op["payee"], "ignore", direction=op["direction"])
+    elif len(links) == 1 and links[0]["target"] == "expense":
+        rule_id = add_bank_rule(conn, op["payee"], "category", get_expense(conn, links[0]["target_id"])["category"])
+    elif len(links) == 1 and links[0]["target"] == "income":
+        kind = get_income(conn, links[0]["target_id"])["kind"]
+        rule_id = add_bank_rule(conn, op["payee"], "salary" if kind == "salary" else "income", income_kind=kind)
+    else:
+        raise Invalid("По этой операции правило не составить")
+    rules = bank_rules(conn)
+    ops = [o for o in conn.execute("SELECT * FROM bank_ops WHERE status = 'new' AND held = 0 ORDER BY op_date, id")
+           if (r := _find_rule(rules, o)) and r["id"] == rule_id]
+    _match_records(conn, ops)
+    _apply_rules(conn, [o for o in ops if _bank_op(conn, o["id"])["status"] == "new"])
+    return bankimport.payee_key(op["payee"]), sum(_bank_op(conn, o["id"])["status"] != "new" for o in ops)
+
+
+def _unsort(conn: sqlite3.Connection, op_id: int) -> dict[str, int]:
+    """Убрать результат разбора: созданные записи удалить (отметки платежей — снять), заменённую зарплату восстановить."""
+    removed = {"expense": 0, "income": 0, "obligation": 0}
+    for ln in conn.execute("SELECT * FROM bank_links WHERE bank_op_id = ?", (op_id,)).fetchall():
+        if ln["created"]:
+            {"expense": delete_expense, "income": delete_income, "obligation": unmark_obligation}[ln["target"]](
+                conn, ln["target_id"])
+            removed[ln["target"]] += 1
+        elif ln["prev"]:
+            p = json.loads(ln["prev"])
+            # если владелец потом сам поправил сумму, его правка важнее
+            conn.execute("UPDATE incomes SET amount = ?, received_on = ?, note = ? WHERE id = ? AND amount = ?",
+                         (p["amount"], p["received_on"], p["note"], ln["target_id"], ln["amount"]))
+    conn.execute("DELETE FROM bank_links WHERE bank_op_id = ?", (op_id,))
+    return removed
+
+
+def bank_reopen(conn: sqlite3.Connection, op_id: int) -> None:
+    """Вернуть разобранную операцию в очередь: записи из неё удаляются, связи с прежними записями снимаются."""
+    if _bank_op(conn, op_id)["status"] == "new":
+        raise Invalid("Операция уже в очереди")
+    _unsort(conn, op_id)
+    conn.execute("UPDATE bank_ops SET status = 'new', held = 1 WHERE id = ?", (op_id,))
 
 
 def undo_bank_import(conn: sqlite3.Connection, import_id: int) -> dict:
@@ -665,17 +777,10 @@ def undo_bank_import(conn: sqlite3.Connection, import_id: int) -> dict:
     ops = [r[0] for r in conn.execute("SELECT id FROM bank_ops WHERE import_id = ?", (import_id,))]
     if not ops:
         raise NotFound
-    marks = ",".join("?" * len(ops))
-    links = conn.execute(f"SELECT target, target_id FROM bank_links WHERE created = 1 AND bank_op_id IN ({marks})",
-                         ops).fetchall()
     removed = {"expense": 0, "income": 0, "obligation": 0}
-    for target, target_id in links:
-        try:
-            {"expense": delete_expense, "income": delete_income, "obligation": unmark_obligation}[target](
-                conn, target_id)
-            removed[target] += 1
-        except NotFound:  # запись уже удалили вручную
-            pass
-    conn.execute(f"DELETE FROM bank_ops WHERE id IN ({marks})", ops)
+    for op_id in ops:
+        for target, n in _unsort(conn, op_id).items():
+            removed[target] += n
+    conn.execute("DELETE FROM bank_ops WHERE import_id = ?", (import_id,))
     return {"ops": len(ops), "expenses": removed["expense"], "incomes": removed["income"],
             "obligations": removed["obligation"]}

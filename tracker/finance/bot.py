@@ -19,7 +19,7 @@ from . import access, backup, service
 from .config import TZ, settings
 from .db import connect, get_owner_id, get_setting, set_owner_id, set_setting
 from .parsing import aliases_from_rows, parse_amount, parse_expense
-from .stats import (categories, day_total, fmt_date_ru, list_obligations, month_flow, month_period, month_summary,
+from .stats import (bank_duplicate, bank_queue, categories, day_total, fmt_date_ru, list_obligations, month_flow, month_period, month_summary,
                     nearest_payday, pay_period, salary_for, salary_record, today, usd_rate)
 
 log = logging.getLogger(__name__)
@@ -29,6 +29,8 @@ BTN_DASH = "📊 Дашборд"
 
 # выбор категории для трат, где она не распозналась: token → (сумма, способ, дата, заметка)
 _pending: dict[str, tuple[int, str, date, str]] = {}
+# трата, похожая на операцию из банка: token → (сумма, категория, способ, дата, заметка, id операции)
+_doubles: dict[str, tuple[int, str, str, date, str, int]] = {}
 
 
 def fmt(n: float | int) -> str:
@@ -236,7 +238,8 @@ OWNER_HELP = (
     "Несколько трат — каждую с новой строки в одном сообщении.\n\n"
     "Поступления — с плюсом: <code>+500к подработка</code>, <code>+200к подарок</code>.\n"
     "Пришла зарплата — <code>/zp</code> (по плану) или <code>/zp 20 000 000</code>.\n\n"
-    "Команды: /today, /month, /pay, /zp, /undo, /reserve 500000, /rate 12300, /export\n"
+    "Траты по картам — пришли выгрузку CSV из Дзен-мани, разберу её вместе с тобой: /bank.\n\n"
+    "Команды: /today, /month, /pay, /zp, /bank, /undo, /reserve 500000, /rate 12300, /export\n"
     "Копия базы — /backup (и сама каждое воскресенье в 20:00).\n"
     "Доступ на просмотр: /invite — ссылка-приглашение, /access — кто смотрит."
 )
@@ -633,9 +636,56 @@ async def handle_expense_line(message: Message, text: str) -> None:
         _pending[token] = (amount, p.method, spent_on, note)
         await message.answer(f"{fmt(amount)} сум — какая категория?", reply_markup=category_keyboard(f"pc:{token}"))
         return
+    text, kb = save_expense(amount, p.category, p.method, spent_on, note)
+    await message.answer(text, reply_markup=kb)
+
+
+def save_expense(amount: int, category: str, method: str, spent_on: date, note: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Записать трату. Похожая операция уже пришла из банка — сначала спросить, чтобы не посчитать её дважды."""
     with connect() as conn:
-        new_id = service.add_expense(conn, amount, p.category, p.method, note, spent_on)
-    await message.answer(saved_text(new_id), reply_markup=saved_keyboard(new_id))
+        op = bank_duplicate(conn, amount, spent_on) if method != "cash" else None
+        if op is None:
+            new_id = service.add_expense(conn, amount, category, method, note, spent_on)
+    if op is None:
+        return saved_text(new_id), saved_keyboard(new_id)
+    token = secrets.token_hex(4)
+    _doubles[token] = (amount, category, method, spent_on, note, op["id"])
+    state = "ждёт разбора" if op["status"] == "new" else "уже записана"
+    return (f"🤔 Похоже, эта трата уже пришла из банка ({state}):\n{fmt_date_ru(date.fromisoformat(op['op_date']))} · "
+            f"{fmt(op['amount'])} сум · {escape(op['payee'])}\n\nТы написал: {fmt(amount)} сум. Это она?",
+            InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✅ Да, это она", callback_data=f"dbl:{token}:y"),
+                InlineKeyboardButton(text="➕ Нет, другая", callback_data=f"dbl:{token}:n")]]))
+
+
+@owner.callback_query(F.data.startswith("dbl:"))
+async def on_double(cb: CallbackQuery) -> None:
+    _, token, answer = cb.data.split(":")
+    item = _doubles.pop(token, None)
+    if item is None:  # повторное нажатие или перезапуск: текст не меняем — там может быть подтверждение записи
+        await cb.answer("Кнопка уже не действует. Если трата не записана, отправь её ещё раз", show_alert=True)
+        return
+    amount, category, method, spent_on, note, op_id = item
+    expense_id = None
+    try:
+        with connect() as conn:
+            if answer == "n":
+                expense_id = service.add_expense(conn, amount, category, method, note, spent_on)
+            else:
+                op = conn.execute("SELECT status FROM bank_ops WHERE id = ?", (op_id,)).fetchone()
+                if op is None or op["status"] in ("own", "ignored"):  # за это время её убрали из учёта
+                    raise service.NotFound
+                if op["status"] == "new":  # операция ждала разбора — твоя запись её и разобрала
+                    expense_id = service.bank_to_expense(conn, op_id, category, note or None)
+    except (service.Invalid, service.NotFound):
+        await cb.message.edit_text("Операция из банка изменилась — отправь трату ещё раз.")
+        await cb.answer()
+        return
+    if expense_id is None:
+        await cb.message.edit_text("👌 Второй раз не записываю: трата из банка уже учтена.")
+    else:
+        await cb.message.edit_text(saved_text(expense_id), reply_markup=saved_keyboard(expense_id))
+    await cb.answer("Готово")
 
 
 @owner.callback_query(F.data.startswith("pc:"))
@@ -647,10 +697,9 @@ async def on_pick_category(cb: CallbackQuery) -> None:
         await cb.answer()
         return
     amount, method, spent_on, note = pending
-    with connect() as conn:
-        new_id = service.add_expense(conn, amount, key, method, note, spent_on)
-    await cb.message.edit_text(saved_text(new_id), reply_markup=saved_keyboard(new_id))
-    await cb.answer("Записано")
+    text, kb = save_expense(amount, key, method, spent_on, note)
+    await cb.message.edit_text(text, reply_markup=kb)
+    await cb.answer()
 
 
 @owner.callback_query(F.data.startswith("del:"))
@@ -692,6 +741,10 @@ async def on_obligation_done(cb: CallbackQuery) -> None:
     ob_id = int(cb.data.split(":")[1])
     try:
         with connect() as conn:
+            ob = service.get_obligation(conn, ob_id)
+            if ob["done_on"]:  # старая кнопка не должна переписать дату и сумму
+                await cb.answer("Уже отмечен", show_alert=True)
+                return
             ob = service.mark_obligation(conn, ob_id)
     except service.NotFound:
         await cb.answer("Платёж не найден", show_alert=True)
@@ -731,6 +784,7 @@ def morning_text(d: date) -> tuple[str, InlineKeyboardMarkup | None]:
         start, _ = pay_period(d)  # последняя выплата (15-е или последний день месяца) не позже сегодня
         received = salary_record(conn, start) is not None
         expected = salary_for(conn, start)
+        to_sort = len(bank_queue(conn))
     balance, period = flow["balance"], month_period(flow, d)
     soon = [o for o in obs if o["overdue"] or date.fromisoformat(o["due_on"]) <= d + timedelta(days=1)]
     payday = start == d
@@ -756,6 +810,8 @@ def morning_text(d: date) -> tuple[str, InlineKeyboardMarkup | None]:
             lines.append(f"• {arrow}{escape(o['title'])} — {fmt(o['uzs'])} сум ({when})")
         lines.append("")
     lines += balance_brief(balance, period)
+    if to_sort:
+        lines.append(f"\n🏦 Из банка не разобрано: {to_sort} — /bank")
     return "\n".join(lines), kb
 
 
@@ -806,6 +862,7 @@ async def setup_bot(bot: Bot) -> None:
         BotCommand(command="today", description="Траты за сегодня"),
         BotCommand(command="month", description="Месяц: план и факт"),
         BotCommand(command="pay", description="Ближайшие платежи"),
+        BotCommand(command="bank", description="Операции из банка: разобрать"),
         BotCommand(command="undo", description="Удалить последнюю трату"),
         BotCommand(command="reserve", description="Пополнить резерв: /reserve 1 млн"),
         BotCommand(command="zp", description="Зарплата пришла: /zp или /zp 20 000 000"),
@@ -845,6 +902,8 @@ async def set_menu_button(bot: Bot, chat_id: int | None) -> None:
 
 def build() -> tuple[Bot, Dispatcher]:
     bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    from . import bot_bank  # здесь, а не сверху: bot_bank сам берёт из этого модуля IsOwner и fmt
     dp = Dispatcher()
-    dp.include_routers(public, member, owner)
+    # bank — раньше owner: ответ «Разделить» — обычный текст, иначе он записался бы новой тратой
+    dp.include_routers(public, member, bot_bank.router, owner)
     return bot, dp

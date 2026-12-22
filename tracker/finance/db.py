@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS invites (
 -- Импорт из банка (выгрузка CSV Дзен-мани): операции по картам. uid — ключ строки выгрузки, повторная загрузка
 -- того же периода записей не создаёт. status: new — ждёт разбора, done — связана с записями, own — перевод между
 -- своими картами, ignored — блокировка с возвратом или пропущена владельцем.
+-- held = 1 — разбирает только владелец, правила не применяются: операция возвращена в очередь или раньше начала учёта.
 CREATE TABLE IF NOT EXISTS bank_ops (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     uid          TEXT NOT NULL UNIQUE,
@@ -111,6 +112,8 @@ CREATE TABLE IF NOT EXISTS bank_ops (
     zen_category TEXT NOT NULL DEFAULT '',
     comment      TEXT NOT NULL DEFAULT '',
     status       TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'done', 'own', 'ignored')),
+    zen_created  TEXT NOT NULL DEFAULT '',
+    held         INTEGER NOT NULL DEFAULT 0,
     import_id    INTEGER NOT NULL,
     created_at   TEXT NOT NULL
 );
@@ -118,23 +121,28 @@ CREATE INDEX IF NOT EXISTS idx_bank_ops_date ON bank_ops(op_date);
 CREATE INDEX IF NOT EXISTS idx_bank_ops_status ON bank_ops(status);
 -- Связь операции банка с записями. created = 1 — запись сделана из операции (загрузкой или разбором):
 -- «Отменить загрузку» её удаляет (отметку платежа — снимает); 0 — запись была раньше и только связана.
+-- prev — JSON прежних суммы, даты и комментария зарплаты, если операция их заменила: «Вернуть» их восстанавливает.
 CREATE TABLE IF NOT EXISTS bank_links (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     bank_op_id INTEGER NOT NULL REFERENCES bank_ops(id) ON DELETE CASCADE,
     target     TEXT NOT NULL CHECK (target IN ('expense', 'income', 'obligation')),
     target_id  INTEGER NOT NULL,
     amount     INTEGER NOT NULL,
-    created    INTEGER NOT NULL DEFAULT 0
+    created    INTEGER NOT NULL DEFAULT 0,
+    prev       TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_bank_links_op ON bank_links(bank_op_id);
 CREATE INDEX IF NOT EXISTS idx_bank_links_target ON bank_links(target, target_id);
--- Правила по получателю: pattern — фрагмент нормализованного получателя, побеждает самый длинный.
+-- Правила по получателю: pattern — начало получателя (целыми словами), побеждает самый длинный.
 CREATE TABLE IF NOT EXISTS bank_rules (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    pattern     TEXT NOT NULL UNIQUE,
+    pattern     TEXT NOT NULL,
+    direction   TEXT NOT NULL CHECK (direction IN ('out', 'in')),
     action      TEXT NOT NULL CHECK (action IN ('category', 'own', 'ignore', 'salary', 'income')),
     category    TEXT REFERENCES categories(key),
     income_kind TEXT,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    UNIQUE (pattern, direction)
 );
 """
 

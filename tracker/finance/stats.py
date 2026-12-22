@@ -5,6 +5,7 @@ import calendar
 import sqlite3
 from datetime import date, datetime, timedelta
 
+from .bankimport import same_amount
 from .config import TZ
 from .db import get_setting
 
@@ -387,6 +388,12 @@ def dashboard(conn: sqlite3.Connection, d: date | None = None) -> dict:
     }
 
 
+def tracked_from(conn: sqlite3.Connection) -> str:
+    """Первый день учёта — начало финансового месяца tracking_start; деньги до него — в остатке на начало учёта."""
+    start = get_setting(conn, "tracking_start")
+    return pay_period(date.fromisoformat(start))[0].isoformat() if start else ""
+
+
 def bank_queue(conn: sqlite3.Connection) -> list[dict]:
     """Операции из банка, которые ждут разбора (status='new'), по дате."""
     return [dict(r) for r in conn.execute("SELECT * FROM bank_ops WHERE status = 'new' ORDER BY op_date, id")]
@@ -396,3 +403,84 @@ def bank_rules(conn: sqlite3.Connection) -> list[dict]:
     """Правила по получателю: самый длинный фрагмент — первым (он и срабатывает)."""
     rows = [dict(r) for r in conn.execute("SELECT * FROM bank_rules")]
     return sorted(rows, key=lambda r: (-len(r["pattern"]), r["pattern"]))
+
+
+def bank_op(conn: sqlite3.Connection, op_id: int) -> dict | None:
+    row = conn.execute("SELECT * FROM bank_ops WHERE id = ?", (op_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def bank_hidden(conn: sqlite3.Connection) -> list[dict]:
+    """Операции, которые не учитываются: свои переводы, возвраты, пропущенные. Новые — первыми."""
+    return [dict(r) for r in conn.execute(
+        "SELECT * FROM bank_ops WHERE status IN ('own', 'ignored') ORDER BY op_date DESC, id DESC")]
+
+
+def bank_partial(conn: sqlite3.Connection) -> list[dict]:
+    """Разобранные операции, у которых часть записей удалена: записано меньше, чем сумма операции."""
+    rows = conn.execute("SELECT o.*, SUM(l.amount) AS linked FROM bank_ops o JOIN bank_links l ON l.bank_op_id = o.id"
+                        " WHERE o.status = 'done' GROUP BY o.id ORDER BY o.op_date, o.id")
+    return [dict(r) for r in rows if r["linked"] < r["amount"] and not same_amount(r["amount"], r["linked"])]
+
+
+def bank_import(conn: sqlite3.Connection, import_id: int) -> dict | None:
+    """Период и число операций загрузки — для подтверждения отмены."""
+    r = conn.execute("SELECT COUNT(*) AS n, MIN(op_date) AS lo, MAX(op_date) AS hi FROM bank_ops WHERE import_id = ?",
+                     (import_id,)).fetchone()
+    return dict(r) if r["n"] else None
+
+
+def bank_unpaid(conn: sqlite3.Connection, op: dict, limit: int = 8, part: bool = False) -> list[dict]:
+    """Неоплаченные исходящие платежи для расхода банка: сначала ближайшие по сумме.
+
+    part — платёж как часть операции («Разделить»): не больше её суммы, сначала ближайшие по сроку.
+    """
+    obs = [o for o in list_obligations(conn) if o["direction"] == "out" and not o["done_on"]]
+    if part:
+        d = date.fromisoformat(op["op_date"])
+        obs = [o for o in obs if o["uzs"] <= op["amount"]]
+        return sorted(obs, key=lambda o: (abs((date.fromisoformat(o["due_on"]) - d).days), o["id"]))[:limit]
+    return sorted(obs, key=lambda o: (abs(o["uzs"] - op["amount"]), o["due_on"]))[:limit]
+
+
+def bank_candidates(conn: sqlite3.Connection, op: dict, days: int = 7, limit: int = 10) -> list[dict]:
+    """Записи, которыми операция уже могла быть внесена: ±7 дней, не связанные с банком целиком, ближайшие по сумме.
+
+    amount — несвязанный остаток записи: одна запись может складываться из нескольких операций.
+    """
+    d = date.fromisoformat(op["op_date"])
+    lo, hi = (d - timedelta(days=days)).isoformat(), (d + timedelta(days=days)).isoformat()
+    sql = {
+        "expense": "SELECT x.id, x.spent_on AS d, x.amount AS a, c.name || CASE WHEN x.note = '' THEN '' ELSE ' · ' ||"
+                   " x.note END AS title FROM expenses x JOIN categories c ON c.key = x.category"
+                   " WHERE x.spent_on BETWEEN ? AND ?",
+        "obligation": "SELECT x.id, x.done_on AS d, x.done_uzs AS a, x.title FROM obligations x"
+                      " WHERE x.direction = 'out' AND x.done_uzs > 0 AND x.done_on BETWEEN ? AND ?",
+        "income": "SELECT x.id, x.received_on AS d, x.amount AS a, x.note AS title, x.kind FROM incomes x"
+                  " WHERE x.received_on BETWEEN ? AND ?",
+    }
+    linked = {(r[0], r[1]): r[2] for r in conn.execute(
+        "SELECT target, target_id, SUM(amount) FROM bank_links GROUP BY target, target_id")}
+    out = []
+    for target in ("income",) if op["direction"] == "in" else ("expense", "obligation"):
+        for r in conn.execute(sql[target], (lo, hi)):
+            used = linked.get((target, r["id"]), 0)
+            if used and same_amount(used, r["a"]) or used >= r["a"]:
+                continue
+            out.append({"target": target, "id": r["id"], "date": r["d"], "amount": r["a"] - used, "title": r["title"],
+                        "kind": r["kind"] if target == "income" else None})
+    return sorted(out, key=lambda x: (abs(x["amount"] - op["amount"]), x["date"]))[:limit]
+
+
+def bank_duplicate(conn: sqlite3.Connection, amount: int, on: date) -> dict | None:
+    """Расход банка, похожий на трату, которую вводят вручную: ±1 день и та же сумма (same_amount).
+
+    Операция ждёт разбора или уже стала тратой сама. Связанные с ручными записями не считаются: они уже учтены.
+    """
+    rows = conn.execute(
+        "SELECT o.* FROM bank_ops o WHERE o.direction = 'out' AND o.op_date BETWEEN ? AND ? AND (o.status = 'new' OR"
+        " EXISTS (SELECT 1 FROM bank_links l WHERE l.bank_op_id = o.id AND l.created = 1 AND l.target = 'expense'))",
+        ((on - timedelta(days=1)).isoformat(), (on + timedelta(days=1)).isoformat())).fetchall()
+    found = [dict(r) for r in rows if same_amount(r["amount"], amount)]
+    return min(found, key=lambda r: (r["status"] != "new", abs((date.fromisoformat(r["op_date"]) - on).days),
+                                     abs(r["amount"] - amount), r["id"]), default=None)

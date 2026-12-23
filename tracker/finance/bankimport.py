@@ -19,6 +19,7 @@ REQUIRED = ("date", "payee", "comment", "outcomeAccountName", "outcome", "outcom
 OWN_DAYS = 1         # свой перевод: расход и приход — в пределах дня
 OWN_FEE = 0.01       # комиссия перевода между своими картами — до 1 %
 CANCEL_DAYS = 3      # блокировка с возвратом — в пределах трёх дней
+TAXI_WORDS = {"TAXI", "YANDEXGO", "YGO"}  # получатель — служба такси
 
 
 class FormatError(ValueError):
@@ -52,6 +53,11 @@ def payee_key(value: str) -> str:
 def is_transfer(payee: str) -> bool:
     """Перевод на карту («P2P», «… TO …»): имени получателя в нём нет, правило по категории невозможно."""
     return "P2P" in payee or " TO " in f" {payee} "
+
+
+def is_taxi(payee: str) -> bool:
+    """Оплата такси: слово целиком, перевод на карту — не такси."""
+    return not is_transfer(payee) and not TAXI_WORDS.isdisjoint(payee_key(payee).split())
 
 
 def rule_matches(pattern: str, payee: str) -> bool:

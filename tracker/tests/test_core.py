@@ -689,6 +689,22 @@ class BankImportTest(unittest.TestCase):
                                                       zen_out("2026-12-10", "KIOSK DEMO", 2_500)))
         self.assertEqual((s["linked"], s["queue"]), (0, 2))
 
+    def test_taxi_links_only_with_taxi_expense(self):
+        from finance.bankimport import is_taxi
+        for payee, expected in (("TAXI DEMO OPLATA", True), ("DEMO YGO UB", True), ("YANDEXGO>CITY UZ", True),
+                                ("TAXIDERMY SHOP", False), ("SHOP>TAXI CITY", False), ("P2P CARD A TO TAXI", False)):
+            self.assertEqual(is_taxi(payee), expected, payee)
+        with connect() as conn:
+            ob = service.add_obligation(conn, date(2026, 12, 8), "Тестовый взнос", 40_000)
+            service.mark_obligation(conn, ob, 40_000, date(2026, 12, 8))
+            service.add_expense(conn, 40_000, "food", "card", "", date(2026, 12, 8))
+            ride = service.add_expense(conn, 41_000, "taxi", "card", "", date(2026, 12, 6))
+            s = service.import_bank_csv(conn, zen_csv(zen_out("2026-12-08", "TAXI DEMO OPLATA", 40_000, CARD_T),
+                                                      zen_out("2026-12-08", "TAXI DEMO OPLATA", 40_000, CARD_T, t="18:00:00")))
+            self.assertEqual((s["linked"], s["queue"]), (1, 1))  # ближе по дате и сумме — еда и платёж, но это не такси
+            self.assertEqual([tuple(r) for r in conn.execute("SELECT target, target_id FROM bank_links")],
+                             [("expense", ride)])
+
     def test_changed_row_is_not_loaded_twice(self):
         with connect() as conn:
             service.add_bank_rule(conn, "SHOP DEMO", "category", "groceries")
@@ -968,6 +984,34 @@ class BankBotTest(unittest.TestCase):
         self.press(ask, "другая")
         again = self.press(ask, "другая")  # двойное нажатие не затирает подтверждение
         self.assertEqual([type(c).__name__ for c in again], ["AnswerCallbackQuery"])
+
+    def test_linked_list_and_unlink(self):
+        with connect() as conn:
+            for day in range(1, 10):
+                service.add_expense(conn, 100_000 + day * 10_000, "food", "card", "<обед>", date(2026, 12, day))
+            service.add_income(conn, 500_000, "gift", date(2026, 12, 10), "")
+            ob = service.add_obligation(conn, date(2026, 12, 11), "Тестовый взнос", 990_000)
+            service.mark_obligation(conn, ob, 990_000, date(2026, 12, 11))
+        self.upload(zen_csv(*[zen_out(f"2026-12-{day:02}", f"SHOP {day}", 100_000 + day * 10_000) for day in range(1, 10)],
+                            zen_in("2026-12-10", "SENDER", 500_000), zen_out("2026-12-11", "CLUB", 990_000)))
+        self.assertEqual(self.rows("SELECT COUNT(*), SUM(created) FROM bank_links"), [(11, 0)])
+        first = self.press(self.say("/bank"), "Связаны с записями (11)")
+        for part in ("Тестовый взнос", "Подарок", "&lt;обед&gt;"):
+            self.assertIn(part, first[0].text)
+        self.assertNotIn("SHOP 1\n", first[0].text)
+        second = self.press(first, "Старше")
+        self.assertIn("SHOP 1\n", second[0].text)
+        back = self.press(second, "110 000")  # связь снята: список на месте, карточка — новым сообщением
+        self.assertEqual([type(c).__name__ for c in back], ["EditMessageText", "SendMessage", "AnswerCallbackQuery"])
+        self.assertIn("(10)", back[0].text)
+        self.assertNotIn("SHOP 1\n", back[0].text)
+        self.assertIn("SHOP 1", back[1].text)
+        self.assertEqual(self.rows("SELECT status, held FROM bank_ops WHERE payee = 'SHOP 1'"), [("new", 1)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM expenses"), [(9,)])  # запись осталась
+        self.press(back, "Продукты")  # разобрана заново: появилась трата из банка
+        again = self.press(second, "110 000")  # старая кнопка не трогает новый разбор
+        self.assertEqual([type(c).__name__ for c in again], ["AnswerCallbackQuery"])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM expenses"), [(10,)])
 
     def test_bad_file_viewer_and_morning(self):
         from finance.bot import morning_text

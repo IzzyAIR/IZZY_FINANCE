@@ -470,7 +470,7 @@ def _refresh_changed(conn: sqlite3.Connection, rows: list[bankimport.Row],
 def _match_records(conn: sqlite3.Connection, ops: list[sqlite3.Row]) -> int:
     """Шаг 4: связать операции с записями, которых ещё нет в bank_links (трата, оплаченный платёж, поступление).
 
-    Наличные не подходят: в банке их нет. ±3 дня, сумма — same_amount. Пары подбираются по ближайшей дате, затем по меньшей разнице суммы: так две одинаковые
+    Наличные не подходят: в банке их нет. Поездка на такси — только с тратой категории «Такси». ±3 дня, сумма — same_amount. Пары подбираются по ближайшей дате, затем по меньшей разнице суммы: так две одинаковые
     траты одного дня связываются с двумя операциями, а не остаются в очереди.
     """
     if not ops:
@@ -480,7 +480,7 @@ def _match_records(conn: sqlite3.Connection, ops: list[sqlite3.Row]) -> int:
     unlinked = "NOT EXISTS (SELECT 1 FROM bank_links l WHERE l.target = '{t}' AND l.target_id = x.id)"
     records = {
         "out": [("expense", r) for r in conn.execute(
-            "SELECT id, spent_on AS d, amount AS a FROM expenses x WHERE method <> 'cash'"
+            "SELECT id, spent_on AS d, amount AS a, category FROM expenses x WHERE method <> 'cash'"
             " AND spent_on BETWEEN ? AND ? AND "
             + unlinked.format(t="expense"), (lo, hi))]
         + [("obligation", r) for r in conn.execute(
@@ -493,7 +493,10 @@ def _match_records(conn: sqlite3.Connection, ops: list[sqlite3.Row]) -> int:
     pairs = []
     for op in ops:
         d = date.fromisoformat(op["op_date"])
+        taxi = op["direction"] == "out" and bankimport.is_taxi(op["payee"])
         for target, r in records[op["direction"]]:
+            if taxi and not (target == "expense" and r["category"] == "taxi"):
+                continue
             days = abs((date.fromisoformat(r["d"]) - d).days)
             if days <= MATCH_DAYS and same_amount(op["amount"], r["a"]):
                 pairs.append((days, abs(op["amount"] - r["a"]) / r["a"], op["id"], target, r["id"]))

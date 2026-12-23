@@ -416,6 +416,28 @@ def bank_hidden(conn: sqlite3.Connection) -> list[dict]:
         "SELECT * FROM bank_ops WHERE status IN ('own', 'ignored') ORDER BY op_date DESC, id DESC")]
 
 
+def bank_linked(conn: sqlite3.Connection) -> list[dict]:
+    """Операции, связанные с записями, которые были раньше (загрузкой или «Уже записано»). Новые — первыми.
+
+    records — эти записи: дата, сумма, название.
+    """
+    ops: dict[int, dict] = {}
+    for r in conn.execute(
+            "SELECT o.*, COALESCE(e.spent_on, i.received_on, b.done_on) AS rec_date,"
+            " COALESCE(e.amount, i.amount, b.done_uzs) AS rec_amount, COALESCE(c.name, b.title) AS rec_title,"
+            " COALESCE(e.note, i.note, '') AS rec_note, i.kind AS rec_kind"
+            " FROM bank_links l JOIN bank_ops o ON o.id = l.bank_op_id"
+            " LEFT JOIN expenses e ON l.target = 'expense' AND e.id = l.target_id"
+            " LEFT JOIN categories c ON c.key = e.category"
+            " LEFT JOIN incomes i ON l.target = 'income' AND i.id = l.target_id"
+            " LEFT JOIN obligations b ON l.target = 'obligation' AND b.id = l.target_id"
+            " WHERE l.created = 0 ORDER BY o.op_date DESC, o.id DESC, l.id"):
+        op = dict(r)
+        rec = {k: op.pop(f"rec_{k}") for k in ("date", "amount", "title", "note", "kind")}
+        ops.setdefault(op["id"], {**op, "records": []})["records"].append(rec)
+    return list(ops.values())
+
+
 def bank_partial(conn: sqlite3.Connection) -> list[dict]:
     """Разобранные операции, у которых часть записей удалена: записано меньше, чем сумма операции."""
     rows = conn.execute("SELECT o.*, SUM(l.amount) AS linked FROM bank_ops o JOIN bank_links l ON l.bank_op_id = o.id"

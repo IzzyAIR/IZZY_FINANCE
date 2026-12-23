@@ -64,7 +64,7 @@
 
 Уже добавлено: `members.expires_at`, `invites.access_days` (30.11.2026); `categories.archived` и таблица `goals`
 (01.12.2026; если `goals` пуста, при старте в неё переносятся три цели из `settings`); `categories.monthly` (04.12.2026);
-таблицы `bank_ops`, `bank_links`, `bank_rules` (импорт из банка, на сервер ещё не выложены).
+таблицы `bank_ops`, `bank_links`, `bank_rules` (импорт из банка, 22.12.2026).
 
 ## Сохранность данных
 

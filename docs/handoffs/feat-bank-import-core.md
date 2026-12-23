@@ -1,7 +1,7 @@
 # feat/bank-import-core: импорт трат по картам из выгрузки CSV Дзен-мани
 
 - Base: fd08907 от 2026-12-15. Задача: план согласован с владельцем 2026-12-21 (Planning, вариант A).
-- Статус: MR 1 закоммичен (12cf9e5), на сервер не выложен. Продолжение — [feat-bank-import-bot.md](feat-bank-import-bot.md).
+- Статус: MR 1 закоммичен (12cf9e5), выложен 2026-12-22 вместе с MR 2. Продолжение — [feat-bank-import-bot.md](feat-bank-import-bot.md).
 
 ## Цель
 

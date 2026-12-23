@@ -20,8 +20,8 @@ from .bankimport import FormatError, is_transfer, payee_key, rule_matches, same_
 from .bot import IsOwner, fmt
 from .db import connect
 from .parsing import aliases_from_rows, parse_expense
-from .stats import (bank_candidates, bank_hidden, bank_import, bank_op, bank_partial, bank_queue, bank_rules,
-                    bank_unpaid, categories, fmt_date_ru, nearest_payday, salary_record, tracked_from, usd_rate)
+from .stats import (bank_candidates, bank_hidden, bank_import, bank_linked, bank_op, bank_partial, bank_queue,
+                    bank_rules, bank_unpaid, categories, fmt_date_ru, nearest_payday, salary_record, tracked_from, usd_rate)
 
 log = logging.getLogger(__name__)
 
@@ -31,7 +31,7 @@ router.callback_query.filter(IsOwner())
 
 MAX_FILE = 5 * 1024 * 1024
 MAX_RULES = 40
-PAGE = 8                                  # операций на странице «Не учтены»
+PAGE = 8                                  # операций на странице «Не учтены» и «Связаны»
 # вид в кнопке → (подпись, вид поступления, комментарий; None — получатель из банка)
 INCOMES = {
     "salary": ("💰 Зарплата", "salary", None), "bonus": ("🎉 Премия", "other", "премия"),
@@ -98,7 +98,7 @@ def bank_view() -> tuple[str, InlineKeyboardMarkup | None]:
     """/bank: сколько ждёт разбора, правила."""
     with connect() as conn:
         queue, rules, hidden = len(bank_queue(conn)), len(bank_rules(conn)), len(bank_hidden(conn))
-        partial = bank_partial(conn)
+        partial, linked = bank_partial(conn), len(bank_linked(conn))
     text = (f"🏦 <b>Операции из банка</b>\nНужно разобрать: <b>{queue}</b>\n\n"
             "Пришли сюда выгрузку CSV из Дзен-мани — загружу только новые операции.")
     if partial:
@@ -106,7 +106,8 @@ def bank_view() -> tuple[str, InlineKeyboardMarkup | None]:
     rows = [[_btn(f"🗂 Разобрать ({queue})", "bk:open")] if queue else []]
     rows += [[_btn(f"⚠️ {_day(o['op_date'])} · {fmt(o['linked'])} из {fmt(o['amount'])}", f"bv:{o['id']}")]
              for o in partial[:10]]
-    rows += [[_btn(f"📒 Правила ({rules})", "bk:rules")] if rules else [],
+    rows += [[_btn(f"🔗 Связаны с записями ({linked})", "bt:0")] if linked else [],
+             [_btn(f"📒 Правила ({rules})", "bk:rules")] if rules else [],
              [_btn(f"🙈 Не учтены ({hidden})", "bh:0")] if hidden else []]
     return text, _kb(*rows) if any(rows) else None
 
@@ -125,6 +126,28 @@ def hidden_view(offset: int) -> tuple[str, InlineKeyboardMarkup]:
     return "\n\n".join(lines), _kb(
         *[[_btn(f"↩️ {_day(o['op_date'])} · {'−' if o['direction'] == 'out' else '+'}{fmt(o['amount'])}", f"bz:{o['id']}")]
           for o in page], nav, [_btn("← Назад", "bk:home")])
+
+
+def linked_view(offset: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Операции, связанные с прежними записями: проверить и снять ошибочную связь."""
+    with connect() as conn:
+        ops = bank_linked(conn)
+    offset = max(0, min(offset, (len(ops) - 1) // PAGE * PAGE))
+    page = ops[offset:offset + PAGE]
+    lines = [f"🔗 <b>Связаны с твоими записями</b> ({len(ops)})"]
+    for o in page:
+        recs = []
+        for r in o["records"]:
+            title = r["title"] or service.INCOME_KINDS.get(r["kind"] or "", "Запись")
+            note = f" · {r['note'][:40]}" if r["note"] else ""
+            recs.append(f"→ {_day(r['date'])} · {fmt(r['amount'])} · {escape(title[:40] + note)}")
+        lines.append("\n".join([_op_line(o), *recs]))
+    lines.append("Если связь неверная, нажми операцию: она вернётся в очередь, а твоя запись останется.")
+    nav = ([_btn("← Новее", f"bt:{offset - PAGE}")] if offset else []) + (
+        [_btn("Старше →", f"bt:{offset + PAGE}")] if offset + PAGE < len(ops) else [])
+    return "\n\n".join(lines), _kb(
+        *[[_btn(f"↩️ Вернуть: {_day(o['op_date'])} · {'−' if o['direction'] == 'out' else '+'}{fmt(o['amount'])}",
+                f"btz:{o['id']}:{offset}")] for o in page], nav, [_btn("← Назад", "bk:home")])
 
 
 def rules_view() -> tuple[str, InlineKeyboardMarkup]:
@@ -386,6 +409,32 @@ async def on_hidden(cb: CallbackQuery) -> None:
     text, kb = hidden_view(int(cb.data.split(":")[1]))
     await cb.message.edit_text(text, reply_markup=kb)
     await cb.answer()
+
+
+@router.callback_query(F.data.startswith("bt:"))
+async def on_linked(cb: CallbackQuery) -> None:
+    text, kb = linked_view(int(cb.data.split(":")[1]))
+    await cb.message.edit_text(text, reply_markup=kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("btz:"))
+async def on_unlink(cb: CallbackQuery) -> None:
+    """Снять связь: список обновляется на месте, карточка операции — новым сообщением."""
+    op_id, offset = map(int, cb.data.split(":")[1:])
+    with connect() as conn:
+        linked = any(o["id"] == op_id for o in bank_linked(conn))
+        if linked:
+            service.bank_reopen(conn, op_id)
+            op, left = bank_op(conn, op_id), len(bank_queue(conn))
+    if not linked:
+        await cb.answer("Эта связь уже снята", show_alert=True)
+        return
+    text, kb = linked_view(offset)
+    await cb.message.edit_text(text, reply_markup=kb)
+    text, kb = card_view(op, left)
+    await cb.message.answer(text, reply_markup=kb)
+    await cb.answer("Вернул в очередь")
 
 
 @router.callback_query(F.data.startswith("bv:"))
